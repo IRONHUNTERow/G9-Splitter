@@ -1,3 +1,9 @@
+**2.1.1**
+
+- **No more window popping up after boot.** If "start with Windows" was set up more than once (an old Startup-folder shortcut or Run-list entry next to the app's own start-up task), the second one opened the window a few minutes after sign-in. The app now moves the extra entries into its folder ("old start-up entries" - nothing is deleted).
+- **Less CPU in the background.** With the window closed, the app checks windows half as often, reads the volume mixer only when you've muted something, finds the taskbar directly, and reads Windows' game list in the background, only when it changes.
+- The run log now notes what started the app, and what it was doing if it ever gets busy.
+
 **New in 2.1**
 
 - **Saved layouts.** Save the game area and where your apps go, then switch from the window, the tray icon or Ctrl+Alt+Shift+1…9.
