@@ -20,7 +20,7 @@ import time
 import traceback
 
 APP_NAME = "G9 Splitter"
-APP_VERSION = "2.1.0"
+APP_VERSION = "2.1.1"
 GITHUB_REPO = "IRONHUNTERow/G9-Splitter"
 FROZEN = bool(getattr(sys, "frozen", False))      # running as the .exe (built with PyInstaller)
 APP_DIR = os.path.dirname(os.path.abspath(sys.executable if FROZEN else __file__))
@@ -147,6 +147,125 @@ def single_instance(name, wait):
         if time.time() >= deadline:
             return None
         time.sleep(0.5)
+
+
+def launched_by():
+    """The program that started this copy, e.g. 'explorer.exe' (a shortcut, the Startup folder or
+    the Run list), 'svchost.exe' (Task Scheduler), 'cmd.exe' (a .bat / .cmd file)."""
+    try:
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.CreateToolhelp32Snapshot.restype = ctypes.c_void_p
+        k32.CreateToolhelp32Snapshot.argtypes = [ctypes.c_uint32, ctypes.c_uint32]
+        for f in (k32.Process32FirstW, k32.Process32NextW):
+            f.restype, f.argtypes = ctypes.c_int, [ctypes.c_void_p, ctypes.POINTER(_PROCESSENTRY32W)]
+        k32.CloseHandle.argtypes = [ctypes.c_void_p]
+        snap = k32.CreateToolhelp32Snapshot(0x2, 0)
+        if not snap or snap == ctypes.c_void_p(-1).value:
+            return "?"
+        procs = {}
+        try:
+            e = _PROCESSENTRY32W()
+            e.dwSize = ctypes.sizeof(_PROCESSENTRY32W)
+            ok = k32.Process32FirstW(snap, ctypes.byref(e))
+            while ok == 1:
+                procs[int(e.th32ProcessID)] = (int(e.th32ParentProcessID), e.szExeFile)
+                ok = k32.Process32NextW(snap, ctypes.byref(e))
+        finally:
+            k32.CloseHandle(snap)
+        parent = procs.get(os.getpid(), (0, ""))[0]
+        name = procs.get(parent, (0, "?"))[1] or "?"
+        if name.lower() in ("cmd.exe", "conhost.exe", "wscript.exe", "cscript.exe"):     # who ran the script?
+            gp = procs.get(parent, (0, ""))[0]
+            name += " < " + (procs.get(gp, (0, "?"))[1] or "?")
+        return name
+    except Exception:
+        return "?"
+
+
+# ---- "Start with Windows" in more than one place makes the app start twice: the second start
+# ---- (an old shortcut in the Startup folder, an old Run-list entry...) comes a few minutes after
+# ---- sign-in and opens the window. With our own start-up task on, those extra ones are moved away.
+STARTUP_DIR = os.path.join(os.environ.get("APPDATA", ""), r"Microsoft\Windows\Start Menu\Programs\Startup")
+OLD_STARTUP_DIR_NAME = "old start-up entries"
+
+
+def _mentions_this_app(text):
+    t = text.lower()
+    return os.path.abspath(__file__).lower() in t or (os.path.abspath(APP_DIR).rstrip("\\").lower() + "\\") in t \
+        or (FROZEN and sys.executable.lower() in t)
+
+
+def tidy_extra_startups(keep_run_entry):
+    """Move other start-with-Windows entries for this app out of the way (into the app folder's
+    'old start-up entries' - nothing is deleted). Returns what was moved."""
+    moved = []
+    dest = os.path.join(APP_DIR, OLD_STARTUP_DIR_NAME)
+    try:
+        for name in os.listdir(STARTUP_DIR):
+            p = os.path.join(STARTUP_DIR, name)
+            if not os.path.isfile(p) or not name.lower().endswith((".lnk", ".cmd", ".bat", ".url", ".vbs", ".ps1")):
+                continue
+            try:
+                with open(p, "rb") as f:
+                    raw = f.read(1 << 20)
+            except OSError:
+                continue
+            if not (_mentions_this_app(raw.decode("latin-1")) or _mentions_this_app(raw.decode("utf-16-le", "ignore"))):
+                continue
+            os.makedirs(dest, exist_ok=True)
+            target = os.path.join(dest, name)
+            k = 2
+            while os.path.exists(target):
+                target = os.path.join(dest, f"{os.path.splitext(name)[0]} ({k}){os.path.splitext(name)[1]}")
+                k += 1
+            try:
+                os.replace(p, target)
+                moved.append("Startup folder: " + name)
+            except OSError:
+                log_error()
+    except OSError:
+        pass
+    try:
+        import winreg
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_KEY, 0, winreg.KEY_READ | winreg.KEY_SET_VALUE) as k:
+            values, i = [], 0
+            while True:
+                try:
+                    values.append(winreg.EnumValue(k, i))
+                except OSError:
+                    break
+                i += 1
+            for name, data, _t in values:
+                if keep_run_entry and name == STARTUP_NAME:
+                    continue
+                if isinstance(data, str) and _mentions_this_app(data):
+                    os.makedirs(dest, exist_ok=True)
+                    with open(os.path.join(dest, "Run list entries.txt"), "a", encoding="utf-8") as f:
+                        f.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')}  {name} = {data}\n")
+                    winreg.DeleteValue(k, name)
+                    moved.append("Run list: " + name)
+    except Exception:
+        log_error()
+    for sub in (RUN_KEY, RUN_KEY.replace("Software\\", "Software\\WOW6432Node\\")):   # for all users: only noted
+        try:
+            import winreg
+            with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, sub) as k:
+                i = 0
+                while True:
+                    try:
+                        name, data, _t = winreg.EnumValue(k, i)
+                    except OSError:
+                        break
+                    i += 1
+                    if isinstance(data, str) and _mentions_this_app(data):
+                        run_log(f"also started by Windows for all users (HKLM Run '{name}') - remove it in "
+                                "Task Manager > Startup apps if the window opens by itself after sign-in")
+        except Exception:
+            pass
+    if moved:
+        run_log("start with Windows was set up more than once - moved the extra ones to "
+                f"'{OLD_STARTUP_DIR_NAME}': " + ", ".join(moved))
+    return moved
 
 
 def tray_class(tip):
@@ -281,8 +400,25 @@ def start_watchdog(root, what):
     root.after(0, beat)
     main_id = threading.main_thread().ident
 
+    def others():
+        """Where every other part of the app is right now (to see who's busy)."""
+        try:
+            names = {t.ident: t.name for t in threading.enumerate()}
+            me = threading.get_ident()
+            out = []
+            for tid, fr in sys._current_frames().items():
+                if tid in (me, main_id):
+                    continue
+                st = traceback.extract_stack(fr)[-2:]
+                out.append(f"{names.get(tid, tid)}: " + " < ".join(
+                    f"{x.name}:{x.lineno}" for x in reversed(st)))
+            return " || ".join(out)
+        except Exception:
+            return "?"
+
     def watch():
-        reported = 0.0
+        reported = busy_logged = 0.0
+        cpu0, t0, n = process_cpu_seconds(), time.time(), 0
         while True:
             time.sleep(2)
             stuck = time.time() - state["beat"]
@@ -294,8 +430,36 @@ def start_watchdog(root, what):
                         if fr else "?"
                 except Exception:
                     where = "?"
-                run_log(f"not responding for {stuck:.0f}s, at: {where[-700:]}")
-    threading.Thread(target=watch, daemon=True).start()
+                run_log(f"not responding for {stuck:.0f}s, at: {where[-700:]} || others: {others()[:900]}")
+            n += 1
+            if n % 5 == 0:                       # every 10 s: how much CPU did the app use?
+                cpu, now = process_cpu_seconds(), time.time()
+                pct = (cpu - cpu0) / max(0.1, now - t0) * 100
+                cpu0, t0 = cpu, now
+                if pct > 30 and now - busy_logged > 600:
+                    busy_logged = now
+                    try:
+                        fr = sys._current_frames().get(main_id)
+                        main_at = " < ".join(f"{x.name}:{x.lineno}" for x in
+                                             reversed(traceback.extract_stack(fr)[-3:])) if fr else "?"
+                    except Exception:
+                        main_at = "?"
+                    run_log(f"busy: used {pct:.0f}% of one CPU core over the last 10s - main: {main_at} || "
+                            f"others: {others()[:900]}")
+    threading.Thread(target=watch, name="g9-watchdog", daemon=True).start()
+
+
+def process_cpu_seconds():
+    """CPU time this process has used so far (all threads), in seconds."""
+    try:
+        k32 = ctypes.windll.kernel32
+        ft = [ctypes.c_uint64() for _ in range(4)]
+        k32.GetCurrentProcess.restype = ctypes.c_void_p
+        k32.GetProcessTimes.argtypes = [ctypes.c_void_p] + [ctypes.POINTER(ctypes.c_uint64)] * 4
+        k32.GetProcessTimes(k32.GetCurrentProcess(), *[ctypes.byref(x) for x in ft])
+        return (ft[2].value + ft[3].value) / 1e7
+    except Exception:
+        return 0.0
 ICON_ICO = os.path.join(RES_DIR, "g9_splitter.ico")
 ICON_PNG = os.path.join(RES_DIR, "g9_splitter.png")
 SHELL_ICON = sys.executable if FROZEN else ICON_ICO     # for shortcuts (a file that stays put)
@@ -778,6 +942,22 @@ def visible_rect(hwnd):
     return window_rect(hwnd)
 
 
+_exe_cache = {}
+
+
+def exe_name_cached(pid):
+    """exe_name, remembered for 30 s (the window list is read every second or two)."""
+    now = time.time()
+    hit = _exe_cache.get(pid)
+    if hit and now - hit[1] < 30:
+        return hit[0]
+    exe = exe_name(pid)
+    if len(_exe_cache) > 400:
+        _exe_cache.clear()
+    _exe_cache[pid] = (exe, now)
+    return exe
+
+
 class WinInfo:
     __slots__ = ("hwnd", "title", "exe", "pid")
 
@@ -794,15 +974,15 @@ def list_windows(skip_pid):
                 return True
             if GetWindowLongPtrW(hwnd, GWL_EXSTYLE) & WS_EX_TOOLWINDOW:
                 return True
-            if is_cloaked(hwnd):
-                return True
             title = window_title(hwnd)
             if not title:
                 return True
             pid = window_pid(hwnd)
             if pid == skip_pid:
                 return True
-            exe = exe_name(pid)
+            if is_cloaked(hwnd):          # (asks the compositor - slow while a game keeps the GPU busy)
+                return True
+            exe = exe_name_cached(pid)
             if title == "Program Manager" and exe.lower() == "explorer.exe":
                 return True
             out.append(WinInfo(hwnd, title, exe, pid))
@@ -821,17 +1001,21 @@ def class_name(hwnd):
 
 
 def taskbars():
+    """The taskbar(s) - found by name (no need to go through every window on the PC)."""
     out = []
-
-    def cb(hwnd, lparam):
-        try:
-            if class_name(hwnd) in TASKBAR_CLASSES:
-                out.append(hwnd)
-        except Exception:
-            pass
-        return True
-
-    EnumWindows(WNDENUMPROC(cb), 0)
+    try:
+        find = ctypes.windll.user32.FindWindowExW
+        find.restype = ctypes.c_void_p
+        find.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_wchar_p, ctypes.c_wchar_p]
+        for cls in TASKBAR_CLASSES:
+            h = None
+            for _ in range(16):
+                h = find(None, h, cls, None)
+                if not h:
+                    break
+                out.append(h)
+    except Exception:
+        log_error()
     return out
 
 
@@ -2718,31 +2902,44 @@ class GameDetector:
         self._cache = {}         # hwnd -> (time, exe, reason)
 
     def windows_known_games(self):
+        """Game Bar's list of games. It holds every program Windows has ever seen (often thousands),
+        so it's read in the background - and read again only when Windows has changed it."""
         now = time.time()
-        if now - self._known_at > 60:
+        if now - self._known_at > 60 and not getattr(self, "_known_busy", False):
             self._known_at = now
-            found = set()
-            try:
-                import winreg
-                with winreg.OpenKey(winreg.HKEY_CURRENT_USER, r"System\GameConfigStore\Children") as root:
-                    i = 0
-                    while True:
-                        try:
-                            sub = winreg.EnumKey(root, i)
-                        except OSError:
-                            break
-                        i += 1
-                        try:
-                            with winreg.OpenKey(root, sub) as k:
-                                path, _ = winreg.QueryValueEx(k, "MatchedExeFullPath")
-                                if path:
-                                    found.add(os.path.basename(str(path)).lower())
-                        except OSError:
-                            pass
-            except Exception:
-                pass
-            self._known = found
+            self._known_busy = True
+            threading.Thread(target=self._read_known_games, name="g9-gamelist", daemon=True).start()
         return self._known
+
+    def _read_known_games(self):
+        try:
+            import winreg
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, r"System\GameConfigStore\Children") as root:
+                info = winreg.QueryInfoKey(root)
+                stamp = (info[0], info[2])                 # how many entries, when it last changed
+                if stamp == getattr(self, "_known_stamp", None):
+                    return
+                found = set()
+                for i in range(info[0] + 100):
+                    try:
+                        sub = winreg.EnumKey(root, i)
+                    except OSError:
+                        break
+                    try:
+                        with winreg.OpenKey(root, sub) as k:
+                            path, _ = winreg.QueryValueEx(k, "MatchedExeFullPath")
+                            if path:
+                                found.add(os.path.basename(str(path)).lower())
+                    except OSError:
+                        pass
+                    if i % 100 == 99:
+                        time.sleep(0.01)                   # gently - never a burst of CPU
+                self._known = found
+                self._known_stamp = stamp
+        except Exception:
+            pass
+        finally:
+            self._known_busy = False
 
     def why_game(self, w):
         """A short reason if this window looks like a game, else None (cached for 2 s)."""
@@ -3001,6 +3198,8 @@ class Engine(FeaturesMixin):
                 if how == "legacy":
                     how = enable_startup(allow_prompt=False)
                 self.startup_on = how is not None
+                if how in ("task", "run"):
+                    tidy_extra_startups(keep_run_entry=(how == "run"))
             except Exception:
                 log_error()
             self._startup_checked = True
@@ -3127,6 +3326,7 @@ class Engine(FeaturesMixin):
                                 "other_monitor": self.cfg.get("other_monitor", "")})
         with self.snap_lock:
             self.snapshot_json = json.dumps(snap)
+            self.snapshot_at = time.time()
 
     def is_borderless(self, hwnd):
         try:
@@ -3136,6 +3336,10 @@ class Engine(FeaturesMixin):
 
     def get_snapshot(self):
         with self.snap_lock:
+            now = time.time()
+            if now - getattr(self, "snapshot_at", 0) > 1.5 and now - getattr(self, "_snap_asked", 0) > 1:
+                self._snap_asked = now                     # the window just opened: catch up
+                self.post(("feature", "snapshot", None))   # (every "feature" item rebuilds the snapshot)
             return self.snapshot_json
 
     # ---------------- queue: hotkeys, focus changes, interface actions ----------------
@@ -3817,7 +4021,7 @@ class Engine(FeaturesMixin):
 
     def my_taskbars(self):
         now = time.time()
-        if not hasattr(self, "_bars") or now - self._bars[0] > 5:
+        if not hasattr(self, "_bars") or now - self._bars[0] > 30:
             self._bars = (now, [t for t in taskbars() if intersect(window_rect(t), self.mon_rect())[2] > 0])
         return self._bars[1]
 
@@ -3931,18 +4135,30 @@ class Engine(FeaturesMixin):
                     zone_of[w.hwnd] = "other"
         self.zone_of = zone_of
 
+    def ui_active(self):
+        """Is the window open and showing? (it asks for news every second while it is)"""
+        return time.time() - getattr(self, "last_poll", 0) < 5
+
     def windows_tick(self):
+        # With the window closed (in the tray) there's nothing to show, so do much less:
+        # read the window list every 2 s, the screens every 6 s, and the volume mixer only
+        # when a program is muted here (to mute its new sound too).
+        active = self.ui_active()
         try:
+            self._wt_n = getattr(self, "_wt_n", 0) + 1
             self.refresh_windows()
-            self.update_zone_contents()
-            if time.time() - getattr(self, "_mix_at", 0) > 2:     # who's muted (Windows' volume mixer)
+            if active or self._wt_n % 3 == 0:
+                self.update_zone_contents()
+            every = 2 if active else (10 if self.mixer.muted else 0)
+            if every and time.time() - getattr(self, "_mix_at", 0) > every:     # (Windows' volume mixer)
                 self._mix_at = time.time()
                 self.mixer.refresh()
-            self.build_snapshot()
+            if active:
+                self.build_snapshot()
         except Exception:
             log_error()
         if not self.closing:
-            self.root.after(1000, self.windows_tick)
+            self.root.after(1000 if active else 2000, self.windows_tick)
 
     # ---------------- misc ----------------
     def set_startup(self, on):
@@ -4560,7 +4776,7 @@ def main():
         ui_host.main()
         return
     start_crash_log()
-    run_log("start " + " ".join(sys.argv[1:]))
+    run_log(("start " + " ".join(sys.argv[1:])).strip() + f" (started by {launched_by()})")
     import secrets
     mutex = single_instance("Local\\G9Splitter2_Engine", wait="--restarted" in sys.argv)
     if not mutex:
