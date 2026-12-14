@@ -20,7 +20,7 @@ import time
 import traceback
 
 APP_NAME = "G9 Splitter"
-APP_VERSION = "2.1.1"
+APP_VERSION = "2.1.2"
 GITHUB_REPO = "IRONHUNTERow/G9-Splitter"
 FROZEN = bool(getattr(sys, "frozen", False))      # running as the .exe (built with PyInstaller)
 APP_DIR = os.path.dirname(os.path.abspath(sys.executable if FROZEN else __file__))
@@ -149,6 +149,12 @@ def single_instance(name, wait):
         time.sleep(0.5)
 
 
+# Programs that start things in the background (Task Scheduler, services, sign-in) - a second
+# start from one of these isn't you clicking the app, so it doesn't open the window.
+BACKGROUND_LAUNCHERS = {"svchost.exe", "taskhostw.exe", "taskeng.exe", "services.exe", "wininit.exe",
+                        "winlogon.exe", "userinit.exe", "sihost.exe", "runtimebroker.exe"}
+
+
 def launched_by():
     """The program that started this copy, e.g. 'explorer.exe' (a shortcut, the Startup folder or
     the Run list), 'svchost.exe' (Task Scheduler), 'cmd.exe' (a .bat / .cmd file)."""
@@ -193,6 +199,45 @@ def _mentions_this_app(text):
     t = text.lower()
     return os.path.abspath(__file__).lower() in t or (os.path.abspath(APP_DIR).rstrip("\\").lower() + "\\") in t \
         or (FROZEN and sys.executable.lower() in t)
+
+
+def _tidy_extra_tasks(dest):
+    """Other Task Scheduler tasks that start this app (e.g. from an older version): saved as .xml
+    into 'old start-up entries', then removed. Our own task is kept."""
+    import csv
+    import io
+    import subprocess
+    moved = []
+    try:
+        r = subprocess.run(["schtasks", "/Query", "/FO", "CSV", "/V", "/NH"], capture_output=True,
+                           creationflags=0x08000000, timeout=60)
+        text = r.stdout.decode("mbcs" if os.name == "nt" else "utf-8", "replace")
+        seen = set()
+        for row in csv.reader(io.StringIO(text)):
+            if len(row) < 9:
+                continue
+            name = row[1].strip()
+            if not name or name in seen or name.strip("\\").lower() == STARTUP_NAME.lower():
+                continue
+            if not any(_mentions_this_app(f) for f in row[2:]):
+                continue
+            seen.add(name)
+            os.makedirs(dest, exist_ok=True)
+            safe = "".join(c if c.isalnum() or c in " -_." else "_" for c in name.strip("\\"))
+            x = subprocess.run(["schtasks", "/Query", "/TN", name, "/XML"], capture_output=True,
+                               creationflags=0x08000000, timeout=30)
+            with open(os.path.join(dest, f"task - {safe}.xml"), "wb") as f:
+                f.write(x.stdout)
+            d = subprocess.run(["schtasks", "/Delete", "/TN", name, "/F"], capture_output=True,
+                               creationflags=0x08000000, timeout=30)
+            if d.returncode == 0:
+                moved.append("Task Scheduler: " + name)
+            else:
+                run_log(f"another Task Scheduler task also starts the app ('{name}') - Windows didn't let us "
+                        "remove it; delete it in Task Scheduler if the window opens by itself after sign-in")
+    except Exception:
+        log_error()
+    return moved
 
 
 def tidy_extra_startups(keep_run_entry):
@@ -246,6 +291,21 @@ def tidy_extra_startups(keep_run_entry):
                     moved.append("Run list: " + name)
     except Exception:
         log_error()
+    moved += _tidy_extra_tasks(dest)
+    common = os.path.join(os.environ.get("ProgramData", r"C:\ProgramData"), r"Microsoft\Windows\Start Menu\Programs\StartUp")
+    try:
+        for name in os.listdir(common):                    # for all users (needs admin to change): only noted
+            p = os.path.join(common, name)
+            try:
+                with open(p, "rb") as f:
+                    raw = f.read(1 << 20)
+            except OSError:
+                continue
+            if _mentions_this_app(raw.decode("latin-1")) or _mentions_this_app(raw.decode("utf-16-le", "ignore")):
+                run_log(f"also started from the all-users Startup folder ('{name}') - remove it there if the "
+                        "window opens by itself after sign-in")
+    except OSError:
+        pass
     for sub in (RUN_KEY, RUN_KEY.replace("Software\\", "Software\\WOW6432Node\\")):   # for all users: only noted
         try:
             import winreg
@@ -4776,12 +4836,15 @@ def main():
         ui_host.main()
         return
     start_crash_log()
-    run_log(("start " + " ".join(sys.argv[1:])).strip() + f" (started by {launched_by()})")
+    by = launched_by()
+    run_log(("start " + " ".join(sys.argv[1:])).strip() + f" (started by {by})")
     import secrets
     mutex = single_instance("Local\\G9Splitter2_Engine", wait="--restarted" in sys.argv)
     if not mutex:
         run_log("not started: already running")
-        if "--from-ui" not in sys.argv:     # (a window that lost the engine asked - nothing to say)
+        if "--from-ui" not in sys.argv and by.split(" < ")[0].lower() in BACKGROUND_LAUNCHERS:
+            run_log("started again in the background (not by you) - leaving the window closed")
+        elif "--from-ui" not in sys.argv:     # (a window that lost the engine asked - nothing to say)
             if not wake_running_copy("G9 Splitter 2"):       # just open the one that's running
                 ctypes.windll.user32.MessageBoxW(None, "G9 Splitter 2 is already running.", APP_NAME, 0x40)
         return
