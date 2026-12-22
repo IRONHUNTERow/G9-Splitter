@@ -1,0 +1,133 @@
+# Builds G9 Splitter 3 (Rust) on Windows, tests it on a real Windows desktop, and publishes
+# "G9-Splitter-3.exe" as a pre-release (so G9 Splitter 2's update check isn't offered it).
+name: G9 Splitter 3
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "G9-Splitter-3/**"
+      - "G9-Splitter-2/web/**"
+      - ".github/workflows/build3.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build
+        working-directory: G9-Splitter-3
+        run: |
+          rustup show active-toolchain
+          cargo build --release
+          cargo test --release
+
+      - name: Version
+        id: ver
+        shell: bash
+        run: |
+          v=$(grep -m1 '^version' G9-Splitter-3/Cargo.toml | sed 's/.*"\(.*\)".*/\1/')
+          echo "version=$v" >> "$GITHUB_OUTPUT"
+          cp G9-Splitter-3/target/release/g9_splitter3.exe G9-Splitter-3.exe
+          ls -la G9-Splitter-3.exe
+
+      - name: Smoke test on a real Windows desktop
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $root = Join-Path $env:RUNNER_TEMP "g9test"
+          $app = Join-Path $root "G9Splitter 3"; $v2 = Join-Path $root "G9Splitter 2"
+          New-Item -ItemType Directory -Force $app, $v2 | Out-Null
+          Copy-Item G9-Splitter-3.exe (Join-Path $app "G9 Splitter 3.exe")
+          '{"theme":"Dark","game_ratio":1.0,"game_height_pct":50,"rules":[{"exe":"notepad.exe","title":"","zone":"left","borderless":false,"lock_mouse":false}]}' |
+            Set-Content -Encoding utf8 (Join-Path $v2 "g9_splitter_config.json")
+          $np = Start-Process notepad -PassThru
+          Start-Sleep 2
+          $env:G9_TEST_TOKEN = "testtoken"
+          $exe = Join-Path $app "G9 Splitter 3.exe"
+          $p = Start-Process $exe -ArgumentList "--tray" -PassThru
+          $log = Join-Path $app "g9_splitter_run.log"
+          for ($i = 0; $i -lt 30 -and -not (Select-String -Quiet -Path $log -Pattern "interface on" -ErrorAction SilentlyContinue); $i++) { Start-Sleep 1 }
+          Get-Content $log
+          $base = ((Select-String -Path $log -Pattern "interface on (http://\S+)").Matches[0].Groups[1].Value)
+          $h = @{ "X-Token" = "testtoken" }
+          Start-Sleep 4
+          $s = Invoke-RestMethod "$base/api/state" -Headers $h
+          "monitor: $($s.monitor)  zones: $($s.zones | ConvertTo-Json -Compress)"
+          "windows: " + (($s.windows | ForEach-Object { "$($_.exe)=$($_.zone)" }) -join ", ")
+          if ($s.version -notmatch "^3\.") { throw "wrong version $($s.version)" }
+          if (-not (Select-String -Quiet -Path $log -Pattern "brought over the settings")) { throw "settings weren't imported" }
+          $n = $s.windows | Where-Object { $_.exe -ieq "notepad.exe" } | Select-Object -First 1
+          if (-not $n) { throw "notepad isn't in the window list" }
+          for ($i = 0; $i -lt 10 -and $n.zone -ne "left"; $i++) {
+            Start-Sleep 1
+            $s = Invoke-RestMethod "$base/api/state" -Headers $h
+            $n = $s.windows | Where-Object { $_.exe -ieq "notepad.exe" } | Select-Object -First 1
+          }
+          if ($n.zone -ne "left") { throw "remembered app wasn't placed on the left (zone: $($n.zone))" }
+          "OK remembered app placed left"
+          $r = Invoke-RestMethod "$base/api/action" -Method Post -Headers $h -ContentType "application/json" `
+            -Body (@{ action = "place"; args = @{ hwnd = $n.hwnd; zone = "right"; borderless = $false } } | ConvertTo-Json)
+          if (-not $r.ok) { throw "place failed: $($r.state.status)" }
+          Start-Sleep 2
+          $s = Invoke-RestMethod "$base/api/state" -Headers $h
+          $n = $s.windows | Where-Object { $_.hwnd -eq $n.hwnd }
+          "status: $($s.status)"
+          if ($n.zone -ne "right") { throw "place right didn't land (zone: $($n.zone))" }
+          "OK place right"
+          $r = Invoke-RestMethod "$base/api/action" -Method Post -Headers $h -ContentType "application/json" `
+            -Body (@{ action = "save_layout"; args = @{ name = "Test" } } | ConvertTo-Json)
+          if ($r.state.layouts -notcontains "Test") { throw "layout not saved" }
+          "OK layout saved"
+          $page = Invoke-WebRequest "$base/" -UseBasicParsing
+          if ($page.Content -notmatch 'id="g9-3"') { throw "page not served" }
+          $icon = Invoke-WebRequest "$base/api/icon?h=$($n.hwnd)&t=testtoken" -UseBasicParsing
+          "icon: $($icon.StatusCode) $($icon.RawContentLength) bytes"
+          $thumb = Invoke-WebRequest "$base/api/thumb?h=$($n.hwnd)&t=testtoken" -UseBasicParsing
+          "preview: $($thumb.StatusCode) $($thumb.RawContentLength) bytes"
+          $bad = Invoke-WebRequest "$base/api/state" -UseBasicParsing -SkipHttpErrorCheck
+          if ($bad.StatusCode -ne 403) { throw "API answered without the token" }
+          "OK web server"
+          # a second start doesn't start a second copy - it opens the window of the first
+          Start-Process $exe -Wait
+          if (-not (Select-String -Quiet -Path $log -Pattern "not started: already running")) { throw "second copy started" }
+          Start-Sleep 6
+          $web = Get-Process msedgewebview2 -ErrorAction SilentlyContinue
+          "WebView2 processes while the window is open: $(@($web).Count)"
+          $s = Invoke-RestMethod "$base/api/state" -Headers $h
+          "OK second start; status: $($s.status)"
+          # resources while sitting in the tray
+          Start-Sleep 20
+          $pp = Get-Process -Id $p.Id
+          "RESOURCES: working set $([math]::Round($pp.WorkingSet64/1MB,1)) MB, private $([math]::Round($pp.PrivateMemorySize64/1MB,1)) MB, CPU so far $([math]::Round($pp.CPU,2)) s, threads $($pp.Threads.Count)"
+          $cpu0 = $pp.CPU; Start-Sleep 30; $pp.Refresh()
+          "CPU used over 30 s idle: $([math]::Round(($pp.CPU - $cpu0) * 1000)) ms"
+          $err = Join-Path $app "g9_splitter_error.log"
+          if (Test-Path $err) { "--- error log"; Get-Content $err }
+          "--- run log"; Get-Content $log
+          Stop-Process -Id $p.Id -Force
+          Stop-Process -Id $np.Id -Force -ErrorAction SilentlyContinue
+          "SMOKE TEST PASSED"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: G9-Splitter-3-${{ steps.ver.outputs.version }}
+          path: G9-Splitter-3.exe
+
+      - name: Publish the pre-release (only for a new version)
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag="v${{ steps.ver.outputs.version }}"
+          if gh release view "$tag" >/dev/null 2>&1; then
+            echo "$tag is already released - nothing to publish."
+            exit 0
+          fi
+          gh release create "$tag" G9-Splitter-3.exe --prerelease \
+            --title "G9 Splitter 3 ($tag, Rust)" --notes-file G9-Splitter-3/RELEASE_NOTES.md
